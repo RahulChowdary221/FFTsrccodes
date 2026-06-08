@@ -1,0 +1,123 @@
+%% ========================================================================
+%  MATLAB Golden Reference for the 1024-pt FFT pipeline
+%  Matches the hardware exactly:
+%    - Q1.15 quantized input (same as the VHDL signal generator LUTs)
+%    - scaled FFT (1/N), like the HLS core's divide-by-2-per-stage
+%    - magnitude = real^2 + imag^2 (same as the mag_cal block)
+%    - top-10 over bins 1..511 (DC excluded, conjugate mirror excluded)
+%    - prints results in the SAME packed format as disp_bins / disp_mags
+%      (rank0 first, 0xFFFF separators) so you can eyeball-match the waveform
+%  ========================================================================
+clear; clc; close all;
+ 
+N      = 1024;
+A      = 0.8;          % headroom amplitude (matches VHDL constant A)
+FUNC   = 4;            % 3=cosine  4=vibration  5=swell  6=DC  (matches FUNC_TYPE)
+ 
+% --- signal parameters (EDIT to match whatever you set in the VHDL) ---
+COSBIN = 64;                 % pure-cosine bin
+VBIN   = [150 300 450];      % vibration orders  (change if you changed them!)
+VAMP   = [0.50 0.25 0.15];   % vibration amplitudes
+SWBIN  = 100;                % swell carrier bin
+SIGMA  = N/6;                % swell Gaussian width
+ 
+n = (0:N-1);
+ 
+%% ---- build the input signal (real-valued, imag = 0) ----
+switch FUNC
+    case 3   % pure cosine
+        s = A*cos(2*pi*COSBIN*n/N);
+    case 4   % vibration: sum of orders
+        s = VAMP(1)*cos(2*pi*VBIN(1)*n/N) + ...
+            VAMP(2)*cos(2*pi*VBIN(2)*n/N) + ...
+            VAMP(3)*cos(2*pi*VBIN(3)*n/N);
+    case 5   % swell: Gaussian envelope * carrier
+        env = exp(-((n-N/2).^2)/(2*SIGMA^2));
+        s   = A*env.*cos(2*pi*SWBIN*n/N);
+    case 6   % DC
+        s = A*ones(1,N);
+    otherwise
+        s = zeros(1,N);
+end
+ 
+%% ---- Q1.15 quantize the input (round + saturate), exactly like the VHDL LUT ----
+xi = round(s*32768);
+xi = min(max(xi,-32768),32767);
+x  = xi/32768;                       % fractional samples fed to the FFT
+ 
+%% ---- scaled FFT (1/N) and hardware-style magnitude ----
+X    = fft(x)/N;                     % scaled mode, matches HLS core
+re_i = min(max(round(real(X)*32768),-32768),32767);   % Q1.15 real, as int16
+im_i = min(max(round(imag(X)*32768),-32768),32767);   % Q1.15 imag, as int16
+magP = re_i.^2 + im_i.^2;            % real^2 + imag^2  (mag_cal / PSD)
+ 
+%% ---- top-10 over bins 1..511 (exclude DC=0 and mirror 512..1023) ----
+band         = magP(2:512);          % MATLAB 1-indexed -> bins 1..511
+[sortM, idx] = sort(band, 'descend');
+top_bins     = idx(1:10);            % bin numbers (1..511)
+top_mags     = sortM(1:10);          % corresponding magnitudes
+ 
+%% ---- print a clean decimal table ----
+fprintf('\n=== MATLAB golden top-10 (FUNC_TYPE = %d) ===\n', FUNC);
+fprintf(' rank |  bin  |   magnitude   |   mag(hex)\n');
+fprintf(' -----+-------+---------------+-----------\n');
+for k = 1:10
+    fprintf('  %2d  | %4d  | %12d  | 0x%08X\n', ...
+            k-1, top_bins(k), top_mags(k), bitand(top_mags(k), hex2dec('FFFFFFFF')));
+end
+ 
+%% ---- print in the HARDWARE waveform format (disp_bins / disp_mags) ----
+%  rank0 first (left), each value followed by 0xFFFF separator, hex.
+bins_str = '';
+mags_str = '';
+for k = 1:10
+    bins_str = [bins_str sprintf('%04X', top_bins(k)) 'FFFF'];          %#ok<AGROW>
+    mags_str = [mags_str sprintf('%08X', uint32(top_mags(k))) 'FFFF'];  %#ok<AGROW>
+end
+fprintf('\n--- matches the waveform registers (read left->right, rank0 first) ---\n');
+fprintf('disp_bins = %s\n', lower(bins_str));
+fprintf('disp_mags = %s\n', lower(mags_str));
+ 
+%% ========================================================================
+%  BLUE PLOTS: Input Signal & Output Spectrum
+%  ========================================================================
+fig = figure('Color', 'w', 'Position', [100 100 1000 650]);
+
+% --- 1. Input Signal Time-Domain Plot ---
+subplot(2, 1, 1);
+plot(n, x, 'b', 'LineWidth', 1.2);    % 'b' sets the line to blue
+grid on;
+xlabel('Sample Index (n)');
+ylabel('Amplitude (Q1.15 fraction)');
+title(sprintf('Input Signal (Time-Domain) - FUNC\\_TYPE = %d', FUNC));
+xlim([0 N-1]);
+ylim([-1.2 1.2]);
+
+% --- 2. Output Magnitude Spectrum Plot ---
+subplot(2, 1, 2);
+hold on;
+% Plot bins 0 to 511 (Nyquist limit) with a blue stem plot
+stem(0:511, magP(1:512), 'b', 'filled', 'MarkerSize', 4, 'LineWidth', 1.2);
+
+% Circle the Top 10 Bins in blue to make them stand out
+plot(top_bins, top_mags, 'bo', 'MarkerSize', 8, 'LineWidth', 1.5); 
+
+grid on;
+xlabel('Bin Number (0..511)');
+ylabel('Magnitude |X|^2');
+title('FFT Output Spectrum (Hardware Scaled magnitude)');
+xlim([0 511]);
+% Add 10% headroom to the y-axis dynamically based on the highest peak
+ylim([0 max(magP(1:512)) * 1.1]); 
+hold off;
+
+%% ========================================================================
+%  TO COMPARE AGAINST HARDWARE:
+%  1. Read disp_bins / disp_mags from your Vivado sim (hex, after sort_done).
+%  2. Compare to the disp_bins / disp_mags strings printed above.
+%     -> BIN values must match. Magnitudes match within ~1 LSB rounding.
+%  3. For an SNR-vs-MATLAB number, export the hardware FFT real/imag and run:
+%        err = X - X_hw;                       % X_hw = hardware output (complex)
+%        SNR = 10*log10(sum(abs(X).^2)/sum(abs(err).^2));
+%        fprintf('Hardware SNR vs MATLAB = %.2f dB\n', SNR);
+%  ========================================================================
